@@ -1,0 +1,430 @@
+/** The MCP surface: tools over the message store. Each read tops up from WhatsApp first if the store is stale. */
+import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { WebStandardStreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js';
+import { z } from 'zod';
+import { DAILY_REPORTS, feedbackRepo, fileIssue } from './feedback.js';
+import { notify } from './notify.js';
+import type { Env, McpProps } from './index.js';
+import type { WhatsAppStore } from './whatsapp-do.js';
+import { mintMediaLink, unlockedStub } from './auth.js';
+import { toJid } from './phone.js';
+import { FAILURE_HINT } from './pull-outcome.js';
+
+const STALE_MS = 10 * 60_000;
+/** What an agent hears while a big backlog is still arriving from WhatsApp. */
+const RUNNING_NOTE = (added: number) =>
+  `WhatsApp is still delivering new messages (${added} so far), and the sync carries on in the background for up to 3 minutes. Call sync_now again in a minute to get the rest.`;
+
+const epoch = (s?: string) => {
+  if (!s) return undefined;
+  const t = Date.parse(s);
+  if (Number.isNaN(t)) throw new Error(`Cannot parse date "${s}" - use ISO format like 2026-03-01`);
+  return Math.floor(t / 1000);
+};
+/** Search results are for skimming; a long broadcast shouldn't flood the context. get_messages has the full text. */
+const clip = (s: string, n = 400) => (s.length > n ? `${s.slice(0, n)}... [+${s.length - n} chars]` : s);
+const oneLine = (s: string, n: number) => clip(s.replace(/\s+/g, ' ').trim(), n);
+const text = (t: string) => ({ content: [{ type: 'text' as const, text: t }] });
+
+/**
+ * WhatsApp doesn't give this server every contact name, so some chats are only a phone number. The
+ * server doesn't manage contacts; whatever contacts tool the agent already has does the lookup. This
+ * line goes wherever an agent might be stuck on a name it can't find, because that's when it helps.
+ */
+const NAME_HINT =
+  `Can't find someone by name? Some chats are known only by phone number. Call unnamed_chats, match those numbers against the user's contacts ` +
+  `if you can reach them (a Google Contacts or Gmail tool, for example), and save what you find with set_contact_names. Searching by name works after that.`;
+
+type Rows = Record<string, any>[];
+
+/** Messages with a file carry their id, which get_media and transcribe_audio take. */
+const mediaTag = (r: Record<string, any>, chat?: string) => (r.media ? ` (media id: ${r.id}${chat ? ` in ${chat}` : ''})` : '');
+const TEXTUAL = /^(text\/|application\/(json|xml|csv)\b)/;
+
+const displayNumber = (jid: string) => (jid.endsWith('@s.whatsapp.net') ? `+${jid.replace('@s.whatsapp.net', '')}` : jid);
+
+function buildServer(wa: DurableObjectStub<WhatsAppStore>, env: Env, origin: string, TZ: string, who: McpProps) {
+  const userId = who.userId;
+  const canTranscribe = Boolean(env.AI);
+  const fmt = new Intl.DateTimeFormat('sv-SE', { timeZone: TZ, dateStyle: 'short', timeStyle: 'short' });
+  const when = (ts: number) => fmt.format(new Date(ts * 1000));
+  const server = new McpServer(
+    { name: 'whatsapp-mcp', version: '0.0.1' },
+    {
+      instructions:
+        `Access to the user's WhatsApp history. It can read and search messages and save names for phone numbers; it cannot send anything. Timestamps are ${TZ}. ` +
+        `Each read first pulls anything new from WhatsApp if the store is more than a few minutes old. ` +
+        `Use list_chats to find a chat, get_messages to read it, search_messages to find things across chats, unanswered_chats for direct messages still waiting on a reply. ` +
+        `Photos, voice notes, videos, documents and stickers show as labels with a media id; get_media fetches the file` +
+        `${canTranscribe ? ' and transcribe_audio turns voice notes into text' : ''}. ${NAME_HINT}`,
+      maxToolInputElements: 10_000,
+    },
+  );
+
+  // One log line per tool call: which tool and how long it took. Never arguments or results.
+  const register = server.registerTool.bind(server) as (...a: any[]) => any;
+  (server as any).registerTool = (name: string, config: unknown, handler: (...a: any[]) => Promise<any>) =>
+    register(name, config, async (...args: any[]) => {
+      const t0 = Date.now();
+      let ok = false;
+      try { const r = await handler(...args); ok = !r?.isError; return r; }
+      finally { console.log(JSON.stringify({ tool: name, ms: Date.now() - t0, ok })); }
+    });
+
+  /** Top up from WhatsApp; never let a failed pull block reading what we already have. */
+  const fresh = async (): Promise<string> => {
+    let notice = '';
+    try {
+      if (!(await wa.isPaired())) return `WhatsApp is not linked yet. Open ${origin}/setup to scan the QR code.\n\n`;
+      const n = await wa.takeNotice(); // once per account; kept even if the refresh below fails
+      if (n) notice = `${n}\n\n`;
+      const r = await wa.pullIfStale(STALE_MS);
+      return notice + (r?.running ? `(${RUNNING_NOTE(r.added)} What follows may be missing the newest messages.)\n\n` : '');
+    } catch (e: any) {
+      return notice + `(could not refresh from WhatsApp: ${e?.message}; showing stored messages)\n\n`;
+    }
+  };
+
+  server.registerTool(
+    'list_chats',
+    {
+      description:
+        'List chats (DMs and groups), most recently active first. Optionally filter by name or number fragment. ' +
+        "If a person you're looking for isn't here by name, they may be a chat known only by number: see unnamed_chats.",
+      inputSchema: { query: z.string().optional(), limit: z.number().int().min(1).max(100).default(30) },
+    },
+    async ({ query, limit }) => {
+      const note = await fresh();
+      const rows = (await wa.listChats(query, limit)) as Rows;
+      if (!rows.length) return text(note + `No chats found${query ? ` matching "${query}"` : ''}. ${query ? NAME_HINT : ''}`.trimEnd());
+      return text(
+        note + rows.map((r) => `${r.name}${r.is_group ? ' [group]' : ''} | ${r.messages} msgs | last ${when(r.last_ts)} | ${r.jid}`).join('\n'),
+      );
+    },
+  );
+
+  server.registerTool(
+    'get_messages',
+    {
+      description:
+        'Read messages from one chat, oldest first. `chat` is a jid from list_chats or a name/number fragment. ' +
+        'By default returns the most recent messages; pass `before` to page back in time or `after` to page forward.',
+      inputSchema: {
+        chat: z.string(),
+        limit: z.number().int().min(1).max(500).default(50),
+        before: z.string().optional().describe('ISO date/time; only messages before this'),
+        after: z.string().optional().describe('ISO date/time; only messages after this'),
+      },
+    },
+    async ({ chat, limit, before, after }) => {
+      const note = await fresh();
+      const matches = (await wa.resolveChat(chat)) as { jid: string; name: string }[];
+      if (!matches.length) return text(note + `No chat matches "${chat}". Try list_chats. ${NAME_HINT}`);
+      if (matches.length > 1 && !chat.includes('@')) {
+        return text(note + `"${chat}" matches several chats, pick one by jid:\n` + matches.map((m) => `${m.name} | ${m.jid}`).join('\n'));
+      }
+      const rows = (await wa.getMessages({ chat: matches[0].jid, limit, before: epoch(before), after: epoch(after) })) as Rows;
+      const head = `# ${matches[0].name} (${rows.length} messages)\n`;
+      return text(note + head + rows.map((r) => `[${when(r.ts)}] ${r.sender}: ${r.body}${mediaTag(r)}`).join('\n'));
+    },
+  );
+
+  server.registerTool(
+    'search_messages',
+    {
+      description:
+        'Search all messages (or one chat) for words, newest matches first. Words are matched whole, ignoring case and accents; several words must all appear; ' +
+        '"quoted words" must appear together in order; a trailing * matches word starts (flight* finds flights). ' +
+        'Messages are stored encrypted, so each search decrypts the history, which takes a few seconds. Put every search you need in `queries` ' +
+        'and the cost is paid once for all of them. To find everything with a person, use list_chats to get their chat. If nobody by that name exists, see unnamed_chats.',
+      inputSchema: {
+        queries: z.array(z.string()).min(1).max(20).optional().describe('Several searches at once. Results come back grouped by query.'),
+        query: z.string().optional().describe('One search. Same as queries with a single item.'),
+        chat: z.string().optional().describe('Restrict to one chat (jid or name fragment)'),
+        since: z.string().optional(),
+        until: z.string().optional(),
+        limit: z.number().int().min(1).max(200).default(30).describe('Most matches to return for each query'),
+      },
+    },
+    async ({ queries, query, chat, since, until, limit }) => {
+      const qs = [...(queries ?? []), ...(query ? [query] : [])].filter((q) => q.trim());
+      if (!qs.length) return text('Give at least one search in `queries`.');
+      const note = await fresh();
+      let chatJid: string | undefined;
+      if (chat) {
+        const m = (await wa.resolveChat(chat)) as { jid: string }[];
+        if (!m.length) return text(note + `No chat matches "${chat}". ${NAME_HINT}`);
+        chatJid = m[0].jid;
+      }
+      const { hits } = await wa.search({ queries: qs, chat: chatJid, since: epoch(since), until: epoch(until), limit });
+      const lines = (rows: typeof hits[number]) => rows.map((r) => `[${when(r.ts)}] ${r.chat_name} | ${r.sender}: ${clip(r.body)}${mediaTag(r, r.chat)}`).join('\n');
+      const none = `No matches. If you were looking for something a particular person said, they may be saved only as a number. ${NAME_HINT}`;
+      if (qs.length === 1) return text(note + (hits[0].length ? lines(hits[0]) : none));
+      return text(note + qs.map((q, i) => `## ${q} (${hits[i].length} match${hits[i].length === 1 ? '' : 'es'})\n${hits[i].length ? lines(hits[i]) : 'No matches.'}`).join('\n\n'));
+    },
+  );
+
+  server.registerTool(
+    'unanswered_chats',
+    {
+      description:
+        'Direct (one-to-one) chats where the other person wrote last and the user has not replied, most recent first. Groups are left out. ' +
+        "A reaction from the user counts as a reply. Each row says how many messages are waiting, since when, and the last one. " +
+        'Looks at chats active in the last 14 days unless `since` says otherwise.',
+      inputSchema: {
+        since: z.string().optional().describe('ISO date; only chats with a message at or after this. Default: 14 days ago'),
+        limit: z.number().int().min(1).max(100).default(30),
+      },
+      annotations: { readOnlyHint: true },
+    },
+    async ({ since, limit }) => {
+      const note = await fresh();
+      const from = epoch(since) ?? Math.floor(Date.now() / 1000) - 14 * 86400;
+      const rows = (await wa.unanswered({ since: from, limit })) as Rows;
+      if (!rows.length) return text(note + `No direct chats are waiting on a reply since ${when(from)}.`);
+      const lines = rows.map(
+        (r) => `${r.name} | ${r.waiting}${r.more ? '+' : ''} waiting since ${when(r.since)} | last ${when(r.last_ts)}: "${oneLine(r.last, 160)}" | ${r.jid}`,
+      );
+      return text(note + `${rows.length} direct chats waiting on a reply:\n${lines.join('\n')}`);
+    },
+  );
+
+  /** A chat for the media tools: a jid as shown, or a name that matches exactly one chat. */
+  const oneChat = async (chat: string): Promise<{ jid: string } | { error: string }> => {
+    const m = (await wa.resolveChat(chat)) as { jid: string; name: string }[];
+    if (!m.length) return { error: `No chat matches "${chat}". Pass the jid shown with the media id.` };
+    if (m.length > 1 && !chat.includes('@')) return { error: `"${chat}" matches several chats, pass the jid:\n` + m.map((c) => `${c.name} | ${c.jid}`).join('\n') };
+    return { jid: m[0].jid };
+  };
+
+  server.registerTool(
+    'get_media',
+    {
+      description:
+        'Fetch the file behind a photo, sticker, voice note, audio, video or document. Take `message_id` from the "(media id: ...)" in get_messages or ' +
+        'search_messages, and `chat` from the same place (the chat you read, or the jid after "in"). Images and stickers come back as images, short audio as ' +
+        'audio, small text documents as text. Videos, PDFs and other large files come back as a download link that works for 10 minutes, because passing ' +
+        'the file itself would fill the conversation: give the link to the user, or fetch it if you can read files from the web. Files over 10 MB are refused. ' +
+        "WhatsApp keeps files for a few weeks; for older ones the phone is asked to upload the file again, which only works while it is online and still has it." +
+        (canTranscribe ? ' For what a voice note says, transcribe_audio is cheaper than fetching the audio.' : ''),
+      inputSchema: {
+        chat: z.string().describe('Chat jid, or a name that matches one chat'),
+        message_id: z.string().describe('The media id shown next to the message'),
+      },
+      annotations: { readOnlyHint: true },
+    },
+    async ({ chat, message_id }) => {
+      const c = await oneChat(chat);
+      if ('error' in c) return text(c.error);
+      const info = await wa.mediaInfo(c.jid, message_id);
+      if (!info.ok) return { content: [{ type: 'text' as const, text: `Could not get that file: ${info.error}.` }], isError: true };
+      const how = embeddable(info.kind, info.mime.split(';')[0].trim(), info.size) ? 'embed' : 'link';
+      console.log(JSON.stringify({ media: info.kind, kb: info.size ? Math.ceil(info.size / 1024) : null, how })); // what people fetch; no names or content
+      if (how === 'link') {
+        const token = await mintMediaLink(env, { userId: who.userId, dek: Buffer.from(who.dek, 'base64') }, c.jid, message_id);
+        const about = `${info.kind}${info.name ? ` "${info.name}"` : ''}, ${info.mime.split(';')[0].trim()}${info.size ? `, ${Math.ceil(info.size / 1024)} KB` : ''}`;
+        const extra = info.kind === 'audio' && canTranscribe ? ' For what it says, use transcribe_audio instead.' : '';
+        return text(`${about}. Too big to pass into this conversation, so here is a link that downloads it for the next 10 minutes: ${origin}/media/${token}${extra}`);
+      }
+      const r = await wa.fetchMedia(c.jid, message_id);
+      if (!r.ok) return { content: [{ type: 'text' as const, text: `Could not get that file: ${r.error}.` }], isError: true };
+      const mime = r.mime.split(';')[0].trim();
+      const about = { type: 'text' as const, text: `${r.kind}${r.name ? ` "${r.name}"` : ''}, ${mime}, ${Math.ceil(r.size / 1024)} KB${r.reuploaded ? ' (uploaded again by the phone)' : ''}` };
+      if (r.kind === 'image' || r.kind === 'sticker') return { content: [about, { type: 'image' as const, data: r.data, mimeType: mime }] };
+      if (r.kind === 'audio') return { content: [about, { type: 'audio' as const, data: r.data, mimeType: mime }] };
+      const uri = `whatsapp://media/${encodeURIComponent(c.jid)}/${encodeURIComponent(message_id)}`;
+      const resource = TEXTUAL.test(mime) ? { uri, mimeType: mime, text: Buffer.from(r.data, 'base64').toString('utf8') } : { uri, mimeType: mime, blob: r.data };
+      return { content: [about, { type: 'resource' as const, resource }] };
+    },
+  );
+
+  if (canTranscribe) {
+    server.registerTool(
+      'transcribe_audio',
+      {
+        description:
+          'Turn voice notes and audio messages in one chat into text. Take the ids from the "(media id: ...)" next to [voice note] or [audio] in get_messages ' +
+          'or search_messages, and put every one you need from a chat in one call. A transcript is kept with its message, so asking again is free, and ' +
+          'get_messages and search_messages show and find its words afterwards. Transcription runs on a speech model at Cloudflare, where this server runs.',
+        inputSchema: {
+          chat: z.string().describe('Chat jid, or a name that matches one chat'),
+          message_ids: z.array(z.string()).min(1).max(20).describe('Media ids of the voice notes'),
+        },
+        annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+      },
+      async ({ chat, message_ids }) => {
+        const c = await oneChat(chat);
+        if ('error' in c) return text(c.error);
+        const rows = await wa.transcribeAudio(c.jid, message_ids);
+        return text(rows.map((r) => (r.ok ? `${r.id}: ${r.text}` : `${r.id}: could not transcribe (${r.text})`)).join('\n\n'));
+      },
+    );
+  }
+
+  server.registerTool(
+    'unnamed_chats',
+    {
+      description:
+        'One-to-one chats that are known only by phone number, busiest first, with the last thing the other person said so you can tell who they are. ' +
+        "Use this when a person can't be found by name. Match the numbers against the user's contacts (for example with a Google Contacts or Gmail tool), " +
+        'then save the names with set_contact_names. Most of these are one-off messages from people who were never saved, so it is normal for many to stay unnamed.',
+      inputSchema: { limit: z.number().int().min(1).max(200).default(50) },
+      annotations: { readOnlyHint: true },
+    },
+    async ({ limit }) => {
+      const rows = (await wa.unnamedChats(limit)) as Rows;
+      if (!rows.length) return text('Every chat has a name.');
+      const lines = rows.map((r) => {
+        const said = r.last_theirs ? ` | they last said: "${oneLine(r.last_theirs, 120)}"` : '';
+        return `${displayNumber(r.jid)} | ${r.messages} msgs | last ${when(r.last_ts)}${said}`;
+      });
+      return text(`${rows.length} chats known only by number (use the number as given with set_contact_names):\n${lines.join('\n')}`);
+    },
+  );
+
+  server.registerTool(
+    'set_contact_names',
+    {
+      description:
+        'Save names for phone numbers, so chats and group messages from them show a name instead of a number. ' +
+        "Only save names you actually found, in the user's contacts or in the conversation itself. Never guess. " +
+        'Numbers can be in any format (+972 52-421-9320, 052-421-9320) or the form shown by unnamed_chats. An empty name removes a saved name. ' +
+        'This only changes how names display on this server. It sends nothing to WhatsApp.',
+      inputSchema: {
+        names: z
+          .array(
+            z.object({
+              number: z.string().describe('Phone number in any format, or a jid'),
+              name: z.string().describe('The name to show. Empty string removes a saved name.'),
+            }),
+          )
+          .min(1)
+          .max(200),
+      },
+      annotations: { idempotentHint: true, destructiveHint: false },
+    },
+    async ({ names }) => {
+      const rows: { jid: string; name: string }[] = [];
+      const bad: string[] = [];
+      for (const n of names) {
+        const raw = n.number.trim();
+        const jid = raw.includes('@') ? raw : toJid(raw, env.DEFAULT_COUNTRY_CODE);
+        const name = n.name.trim().slice(0, 100);
+        // a number or a masked placeholder isn't a name
+        if (!jid || /∙/.test(name) || (name && /^[\d\s+-]*$/.test(name))) bad.push(raw);
+        else rows.push({ jid, name });
+      }
+      const r = rows.length ? await wa.setNames(rows) : { saved: 0, removed: 0, withChat: 0 };
+      const parts = [
+        `Saved ${r.saved} name${r.saved === 1 ? '' : 's'}${r.removed ? `, removed ${r.removed}` : ''}. ${r.withChat} of ${rows.length} numbers have a chat here.`,
+      ];
+      if (bad.length) {
+        parts.push(
+          `Skipped ${bad.length} you gave that I couldn't use: ${bad.join(', ')}. A number needs a country code (or the server needs DEFAULT_COUNTRY_CODE set), and a name can't be a number.`,
+        );
+      }
+      return text(parts.join(' '));
+    },
+  );
+
+  server.registerTool(
+    'link_status',
+    {
+      description: 'Is WhatsApp linked, when was the last pull, and how much is stored. Use this first if anything looks wrong.',
+      inputSchema: {},
+      annotations: { readOnlyHint: true },
+    },
+    async () => {
+      const i = await wa.linkInfo();
+      const dm = i.contact ? ` The operator is @${i.contact} on X.` : '';
+      if (i.rejected) {
+        return text(`Not linked. This history was larger than the service takes (${i.rejected.messages.toLocaleString()} messages; the limit is ${i.limits.messages ? `${i.limits.messages.toLocaleString()} messages` : `${i.limits.mb} MB`}), so it was not kept and the phone was unlinked. Nothing is stored.${dm}`);
+      }
+      if (!i.paired) return text(`Not linked. The owner needs to scan a QR code at ${origin}/setup.${i.messages ? ` The ${i.messages} messages already stored are kept.` : ''}`);
+      const last = i.lastPull ? when(Math.floor(i.lastPull / 1000)) : 'never';
+      const failure = i.failure ? ` The last attempt, ${when(Math.floor(i.failure.at / 1000))}, failed (${i.failure.reason}). ${FAILURE_HINT}` : '';
+      const unnamed = i.unnamed ? ` ${i.unnamed} chats are known only by phone number (see unnamed_chats).` : '';
+      return text(`Linked. Last pull ${last}.${failure} Stored: ${i.messages} messages across ${i.chats} chats.${unnamed} ${i.full ? ` This account has reached the size limit, so new messages are no longer being added.${dm}` : ''} To link a different phone or fix a broken session, call relink.`);
+    },
+  );
+
+  server.registerTool(
+    'relink',
+    {
+      description:
+        'Unlink the current WhatsApp session and start over. Stored messages are kept. The owner must then open the returned URL and scan a QR code with their phone, which an agent cannot do for them. ' +
+        'Use when link_status says not linked, or the owner asks to relink or re-import history.',
+      inputSchema: {},
+      annotations: { destructiveHint: true },
+    },
+    async () => {
+      await wa.logout();
+      return text(`Unlinked. Ask the owner to open ${origin}/setup and scan the QR code (WhatsApp > Settings > Linked Devices > Link a Device). History is re-imported on the new link; stored messages are kept.`);
+    },
+  );
+
+  server.registerTool(
+    'sync_now',
+    {
+      description: 'Force a pull of new messages from WhatsApp right now and report how many arrived.',
+      inputSchema: {},
+    },
+    async () => {
+      if (!(await wa.isPaired())) return text(`WhatsApp is not linked yet. Open ${origin}/setup to scan the QR code.`);
+      const r = await wa.pullFor();
+      const c = await wa.counts();
+      if (r.failed) return { ...text(`Sync failed (${r.reason}). ${FAILURE_HINT} Store holds ${c.messages} messages across ${c.chats} chats.`), isError: true };
+      if (r.running) return text(`${RUNNING_NOTE(r.added)} Store now holds ${c.messages} messages across ${c.chats} chats.`);
+      return text(`Pulled ${r.added} new messages in ${(r.ms / 1000).toFixed(1)}s (${r.reason}). Store now holds ${c.messages} messages across ${c.chats} chats.`);
+    },
+  );
+
+  /** Small, model-readable files go in the result; anything that would flood the conversation goes by link. */
+  function embeddable(kind: string, mime: string, size?: number) {
+    if (kind === 'image' || kind === 'sticker') return !size || size <= 3 * 1024 * 1024;
+    if (kind === 'audio') return Boolean(size) && size! <= 1024 * 1024;
+    if (TEXTUAL.test(mime)) return Boolean(size) && size! <= 200 * 1024;
+    return false; // videos, PDFs, everything else
+  }
+
+  if (env.GITHUB_TOKEN) server.registerTool(
+    'send_feedback',
+    {
+      description:
+        `Report a bug in this WhatsApp service, or suggest something, to the person who runs it. Use it when something here fails or the user asks for a feature. ` +
+        `Check with the user first. The report becomes a PUBLIC GitHub issue in ${feedbackRepo(env)}, readable by anyone, so include only what is needed to ` +
+        `diagnose it: which tool you called, what you expected, what happened, the exact error text and roughly when. Never include message contents, ` +
+        `names, phone numbers, chat names or anything else personal. The operator can see which account sent it, so you don't need to identify the user. ` +
+        `Up to ${DAILY_REPORTS} reports a day.`,
+      inputSchema: {
+        kind: z.enum(['bug', 'idea']).describe('bug: something is broken. idea: a feature or change request.'),
+        title: z.string().min(5).max(100).describe('One line, like a good issue title'),
+        details: z.string().min(20).max(4000).describe('What happened, or what is wanted and why. Nothing personal.'),
+      },
+    },
+    async ({ kind, title, details }) => {
+      const registry = env.REGISTRY.get(env.REGISTRY.idFromName('seats'));
+      if ((await registry.reportsToday(userId)) >= DAILY_REPORTS) return { ...text(`This account has sent ${DAILY_REPORTS} reports today, the daily limit. Try again tomorrow.`), isError: true };
+      let issue: { number: number; url: string };
+      try { issue = await fileIssue(env, { kind, title, details, origin }); }
+      catch (e: any) { return { ...text(`Could not file the report (${e?.message}). Try again later.`), isError: true }; }
+      await registry.noteReport(userId, issue.number);
+      const email = await registry.email(userId).catch(() => null);
+      await notify(env, `whatsapp-mcp: ${kind} report #${issue.number}`, `${title}\n\n${issue.url}\n\nAccount: ${userId}${email ? ` (${email})` : ''}\nLog: ${origin}/debug?u=${userId}`);
+      return text(`Filed as issue #${issue.number}: ${issue.url}. The operator gets an email about it.`);
+    },
+  );
+
+  return server;
+}
+
+export async function handleMcp(request: Request, env: Env, who: McpProps): Promise<Response> {
+  // Stateless: no server-to-client stream (GET) and no session to end (DELETE). The spec's answer is 405.
+  // Without it the SDK opens a stream that never sends, the request dies, and clients reconnect in a tight loop.
+  if (request.method !== 'POST') return new Response(null, { status: 405, headers: { allow: 'POST' } });
+  const wa = await unlockedStub(env, who);
+  const server = buildServer(wa, env, new URL(request.url).origin, await wa.timezone(), who);
+  const transport = new WebStandardStreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
+  await server.connect(transport);
+  return transport.handleRequest(request);
+}
