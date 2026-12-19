@@ -540,6 +540,9 @@ async def tool_ler_anexo(contato: str = "", numero: str = "", nome_arquivo: str 
         if len(txt) > 50:
             return f"Conteúdo de {rot}:\n{txt}"
         return f"{rot}: o PDF não tem texto (parece escaneado); peça ao Felipe para encaminhá-lo no grupo que eu leio como imagem."
+    if mime.startswith("audio/"):
+        async with _whisper_lock:
+            return f"Transcrição de {rot}: " + await asyncio.to_thread(_transcribe_sync, res["base64"])
     blk = media_block(res)
     if blk and blk["type"] == "image":
         return [{"type": "text", "text": rot}, blk]
@@ -585,6 +588,11 @@ async def executar_envio(p: dict) -> str:
     if p.get("anexo"):
         res = await fetch_media(p["anexo"]["inst"], p["anexo"]["id"])
         mime = (res.get("mimetype") or "application/octet-stream").split(";")[0]
+        if mime.startswith("audio/"):
+            await evo("POST", f"/message/sendWhatsAppAudio/{inst}", json={"number": p["alvo"], "audio": res["base64"]})
+            if p.get("texto"):
+                await evo("POST", f"/message/sendText/{inst}", json={"number": p["alvo"], "text": p["texto"]})
+            return f"✅ Áudio enviado pelo {p['numero']} para {p['rotulo']}."
         await evo("POST", f"/message/sendMedia/{inst}", json={
             "number": p["alvo"], "mediatype": "image" if mime.startswith("image/") else "document",
             "mimetype": mime, "media": res["base64"], "fileName": res.get("fileName") or "arquivo",
@@ -592,6 +600,101 @@ async def executar_envio(p: dict) -> str:
     else:
         await evo("POST", f"/message/sendText/{inst}", json={"number": p["alvo"], "text": p["texto"]})
     return f"✅ Enviado pelo {p['numero']} para {p['rotulo']}."
+
+
+NOTION_TOKEN = os.environ.get("NOTION_TOKEN", "")
+NOTION_PARENT = os.environ.get("NOTION_PAGINA_JONNY", "")
+
+
+async def notion(method: str, path: str, **kw):
+    async with httpx.AsyncClient(timeout=30) as c:
+        r = await c.request(method, "https://api.notion.com/v1" + path, headers={
+            "Authorization": f"Bearer {NOTION_TOKEN}", "Notion-Version": "2022-06-28"}, **kw)
+        if r.status_code >= 400:
+            raise RuntimeError(f"Notion {r.status_code}: {r.text[:300]}")
+        return r.json()
+
+
+def _notion_title(obj: dict) -> str:
+    props = obj.get("properties") or {}
+    for v in props.values():
+        if v.get("type") == "title":
+            return "".join(t.get("plain_text", "") for t in v.get("title") or []) or "(sem título)"
+    return "".join(t.get("plain_text", "") for t in obj.get("title") or []) or "(sem título)"
+
+
+async def tool_notion_buscar(texto: str):
+    res = await notion("POST", "/search", json={"query": texto, "page_size": 10})
+    itens = [f"- {_notion_title(o)} | {o['object']} | id {o['id']} | editado {o.get('last_edited_time', '')[:10]}"
+             for o in res.get("results", [])]
+    return "\n".join(itens) or "Nada encontrado (a página precisa estar compartilhada com a integração Jonny)."
+
+
+def _rich(blk: dict) -> str:
+    d = blk.get(blk.get("type"), {}) or {}
+    return "".join(t.get("plain_text", "") for t in d.get("rich_text") or [])
+
+
+async def tool_notion_ler(id: str):
+    pid = id.replace("-", "").split("/")[-1].split("?")[0][-32:]
+    out, cursor = [], None
+    try:
+        page = await notion("GET", f"/pages/{pid}")
+        out.append(f"# {_notion_title(page)}")
+    except Exception:
+        db_ = await notion("POST", f"/databases/{pid}/query", json={"page_size": 50})
+        return "\n".join(f"- {_notion_title(o)} (id {o['id']})" for o in db_.get("results", []))
+    for _ in range(5):
+        q = f"?page_size=100" + (f"&start_cursor={cursor}" if cursor else "")
+        res = await notion("GET", f"/blocks/{pid}/children{q}")
+        for b in res.get("results", []):
+            t = b.get("type")
+            if t == "child_page":
+                out.append(f"[subpágina] {b['child_page'].get('title')} (id {b['id']})")
+            elif t == "child_database":
+                out.append(f"[banco de dados] {b['child_database'].get('title')} (id {b['id']})")
+            else:
+                txt = _rich(b)
+                if txt:
+                    pre = {"heading_1": "# ", "heading_2": "## ", "heading_3": "### ", "bulleted_list_item": "- ",
+                           "numbered_list_item": "1. ", "to_do": "[x] " if (b.get("to_do") or {}).get("checked") else "[ ] "}.get(t, "")
+                    out.append(pre + txt)
+        if not res.get("has_more"):
+            break
+        cursor = res.get("next_cursor")
+    return "\n".join(out)[:60000]
+
+
+def _paragraphs(texto: str):
+    blocks = []
+    for linha in texto.split("\n"):
+        tipo = "paragraph"
+        if linha.startswith("## "):
+            tipo, linha = "heading_2", linha[3:]
+        elif linha.startswith("- "):
+            tipo, linha = "bulleted_list_item", linha[2:]
+        blocks.append({"object": "block", "type": tipo, tipo: {"rich_text": [{"type": "text", "text": {"content": linha[:1900]}}]}})
+    return blocks[:100]
+
+
+async def tool_notion_criar(titulo: str, conteudo: str, pagina_mae: str = ""):
+    parent = (pagina_mae or NOTION_PARENT).replace("-", "").split("/")[-1].split("?")[0][-32:]
+    if not parent:
+        r = await notion("POST", "/search", json={"filter": {"property": "object", "value": "page"}, "page_size": 1})
+        if not r.get("results"):
+            return "Nenhuma página do Notion está compartilhada com o Jonny; peça ao Felipe para compartilhar uma."
+        parent = r["results"][0]["id"]
+    page = await notion("POST", "/pages", json={
+        "parent": {"page_id": parent},
+        "properties": {"title": {"title": [{"type": "text", "text": {"content": titulo[:200]}}]}},
+        "children": _paragraphs(conteudo)})
+    return f"Página criada: {page.get('url')}"
+
+
+async def tool_notion_acrescentar(id: str, conteudo: str):
+    pid = id.replace("-", "").split("/")[-1].split("?")[0][-32:]
+    await notion("PATCH", f"/blocks/{pid}/children", json={"children": _paragraphs(conteudo)})
+    return "Conteúdo acrescentado."
 
 
 NUM_PROP = {"type": "string", "description": "'01', '02' ou 'todos'"}
@@ -652,7 +755,25 @@ TOOLS = [
          "id": {"type": "integer"}, "descricao": {"type": "string"}, "prazo": {"type": "string"},
          "status": {"type": "string"}}, "required": ["id"]}},
 ]
+NOTION_TOOLS = [
+    {"name": "notion_buscar", "description": "Busca páginas e bancos de dados no Notion do Felipe pelo título/texto.",
+     "input_schema": {"type": "object", "properties": {"texto": {"type": "string"}}, "required": ["texto"]}},
+    {"name": "notion_ler", "description": "Lê uma página (ou lista itens de um banco de dados) do Notion pelo id ou link.",
+     "input_schema": {"type": "object", "properties": {"id": {"type": "string"}}, "required": ["id"]}},
+    {"name": "notion_criar", "description": "Cria uma página nova no Notion. conteudo em linhas; '## ' vira título, '- ' vira item. "
+                                           "pagina_mae = id/link (opcional; padrão: página do Jonny).",
+     "input_schema": {"type": "object", "properties": {"titulo": {"type": "string"}, "conteudo": {"type": "string"},
+                                                       "pagina_mae": {"type": "string"}}, "required": ["titulo", "conteudo"]}},
+    {"name": "notion_acrescentar", "description": "Acrescenta texto ao final de uma página existente do Notion.",
+     "input_schema": {"type": "object", "properties": {"id": {"type": "string"}, "conteudo": {"type": "string"}},
+                      "required": ["id", "conteudo"]}},
+]
+if NOTION_TOKEN:
+    TOOLS += NOTION_TOOLS
+
 TOOL_FUNCS = {
+    "notion_buscar": tool_notion_buscar, "notion_ler": tool_notion_ler,
+    "notion_criar": tool_notion_criar, "notion_acrescentar": tool_notion_acrescentar,
     "conversas_recentes": tool_conversas_recentes, "ler_conversa": tool_ler_conversa,
     "buscar_mensagens": tool_buscar_mensagens, "listar_tarefas": tool_listar_tarefas,
     "criar_tarefa": tool_criar_tarefa, "concluir_tarefa": tool_concluir_tarefa,
@@ -669,6 +790,8 @@ Regras:
 - Use as ferramentas para buscar a informação antes de responder; nunca invente o que alguém disse.
 - Cite sempre o contato e o número (01/02) de onde veio a informação.
 - Quando ele pedir para anotar/lembrar algo, crie uma tarefa. Quando disser que fez algo, conclua a tarefa.
+- Notion: se tiver as ferramentas notion_*, busque/leia/salve no Notion do Felipe quando ele pedir.
+- Para encaminhar algo que ele mandou/encaminhou ou marcou (respondeu) no grupo, use preparar_envio com anexo_contato='grupo'.
 - Você ouve áudios (ferramenta ouvir_audios; áudios do Felipe no grupo chegam já transcritos).
 - Você lê PDFs e imagens (ferramenta ler_anexo, ou o arquivo que vier junto da mensagem dele).
 - Envio/encaminhamento: só quando o Felipe pedir explicitamente. Use preparar_envio e mostre a ele destinatário, número de saída e texto exato;
@@ -935,6 +1058,14 @@ async def webhook(secret: str, request: Request, event: str = ""):
                 mine = con.execute("select 1 from enviados where id=?", (key.get("id"),)).fetchone()
             if mine or not texto or texto.startswith(BOT_PREFIX):
                 continue
+            ctx = ((rec.get("message") or {}).get("extendedTextMessage") or {}).get("contextInfo") or {}
+            if ctx.get("quotedMessage") and ctx.get("stanzaId"):
+                qm = ctx["quotedMessage"]
+                qtxt = extract_text(qm).strip()
+                if any(k in qm for k in MEDIA_KEYS) or "audioMessage" in qm:
+                    kv_set("grupo_anexo", json.dumps({"id": ctx["stanzaId"], "nome": qtxt or "anexo"}, ensure_ascii=False))
+                    qtxt += " (este anexo é o 'grupo' para ler_anexo/preparar_envio)"
+                texto = f"[respondendo à mensagem do grupo: {qtxt[:3000]}]\n{texto}"
             mi = media_info(rec)
             if mi:
                 anexo = {"id": key.get("id"), "nome": mi["nome"]}
@@ -947,6 +1078,7 @@ async def webhook(secret: str, request: Request, event: str = ""):
             if is_forwarded(rec):
                 texto = "[mensagem encaminhada para você analisar] " + texto
             if texto.startswith("[áudio]"):
+                kv_set("grupo_anexo", json.dumps({"id": key.get("id"), "nome": "áudio"}))
                 asyncio.create_task(handle_audio(key.get("id"), is_forwarded(rec)))
                 continue
             asyncio.create_task(handle_command(texto))
