@@ -292,12 +292,29 @@ _whisper = None
 _whisper_lock = asyncio.Lock()
 
 
+def _decode_audio(raw: bytes):
+    """Decodifica qualquer áudio (ogg/opus, mp3, m4a) para 16 kHz mono float32."""
+    import av
+    import numpy as np
+    chunks = []
+    with av.open(io.BytesIO(raw), mode="r") as cont:
+        rs = av.AudioResampler(format="s16", layout="mono", rate=16000)
+        for frame in cont.decode(audio=0):
+            for f in rs.resample(frame):
+                chunks.append(f.to_ndarray().reshape(-1))
+        for f in rs.resample(None):
+            chunks.append(f.to_ndarray().reshape(-1))
+    if not chunks:
+        return np.zeros(16000, dtype=np.float32)
+    return np.concatenate(chunks).astype(np.float32) / 32768.0
+
+
 def _transcribe_sync(b64: str) -> str:
     global _whisper
     if _whisper is None:
         from faster_whisper import WhisperModel
         _whisper = WhisperModel(WHISPER_MODEL, device="cpu", compute_type="int8")
-    segs, _ = _whisper.transcribe(io.BytesIO(base64.b64decode(b64)), language="pt", vad_filter=True, beam_size=1)
+    segs, _ = _whisper.transcribe(_decode_audio(base64.b64decode(b64)), language="pt", vad_filter=True, beam_size=1)
     return " ".join(s.text.strip() for s in segs).strip()
 
 
@@ -530,6 +547,7 @@ async def tool_ouvir_audios(contato: str, numero: str = "", quantidade: int = 3)
                 with db() as con:
                     con.execute("update msgs set texto=? where id=?", ("[áudio] " + txt, r["id"]))
             except Exception as e:
+                log.exception("ouvir_audios")
                 txt = f"(não consegui transcrever: {e})"
         out.append(f"{fmt_ts(r['ts'])} {quem} (áudio): {txt}")
     return "\n".join(out)
