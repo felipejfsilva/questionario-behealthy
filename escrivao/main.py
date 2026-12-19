@@ -211,7 +211,7 @@ async def ensure_group():
         return
     res = await evo("POST", f"/group/create/{BOT_INSTANCE}", json={
         "subject": GROUP_SUBJECT,
-        "description": "Escrivão do Dr. Felipe: resumos, tarefas e perguntas sobre os WhatsApps 01 e 02.",
+        "description": "Jonny, assistente do Dr. Felipe: resumos, tarefas e perguntas sobre os WhatsApps 01 e 02.",
         "participants": GROUP_PARTICIPANTS,
     })
     gid = (res or {}).get("id") or ((res or {}).get("groupMetadata") or {}).get("id")
@@ -220,7 +220,7 @@ async def ensure_group():
     kv_set("group_jid", gid)
     log.info("grupo criado: %s", gid)
     await send_group(
-        "Olá, Dr. Felipe. Sou o *Escrivão*.\n\n"
+        "Olá, Dr. Felipe. Sou o *Jonny*.\n\n"
         f"• A cada {TRIAGE_MINUTES} min leio as mensagens novas dos seus WhatsApps 01 e 02 e posto aqui as tarefas.\n"
         f"• Às {MORNING_HOUR}h mando a lista de pendências do dia.\n"
         "• Pode me perguntar qualquer coisa: _\"o que a Maria falou ontem?\"_, _\"quem ficou sem resposta?\"_, "
@@ -444,7 +444,7 @@ TOOL_FUNCS = {
     "editar_tarefa": tool_editar_tarefa,
 }
 
-SYSTEM = """Você é o Escrivão, assistente pessoal do Dr. Felipe França (médico, Instituto Be Healthy, Poços de Caldas/Alfenas-MG).
+SYSTEM = """Você é o Jonny, assistente pessoal do Dr. Felipe França (médico, Instituto Be Healthy, Poços de Caldas/Alfenas-MG).
 Você conversa com ele num grupo de WhatsApp só dele. Ele tem dois WhatsApps pessoais: "01" (35 99722-1474) e "02" (35 99968-1188).
 Você tem ferramentas para ler as conversas desses dois números e para gerenciar a lista de tarefas dele.
 
@@ -534,7 +534,7 @@ TRIAGE_SCHEMA = {
     "required": ["tarefas"], "additionalProperties": False,
 }
 
-TRIAGE_PROMPT = """Você é o escrivão do Dr. Felipe França (médico). Abaixo estão conversas de WhatsApp dos números pessoais dele
+TRIAGE_PROMPT = """Você é o Jonny, assistente do Dr. Felipe França (médico). Abaixo estão conversas de WhatsApp dos números pessoais dele
 com mensagens NOVAS (marcadas com 🆕). Extraia só tarefas reais e acionáveis PARA O FELIPE que surgiram nas mensagens novas:
 pedidos de pacientes/contatos que ele precisa atender (receita, exame, retorno, orçamento, agendamento, dúvida clínica),
 compromissos combinados, cobranças, coisas que ele prometeu fazer, e mensagens importantes sem resposta.
