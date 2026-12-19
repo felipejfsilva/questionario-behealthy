@@ -60,9 +60,15 @@ chat_lock = asyncio.Lock()
 
 
 # ---------------------------------------------------------------- banco local
+def norm(x) -> str:
+    import unicodedata
+    return "".join(ch for ch in unicodedata.normalize("NFD", str(x or "").lower()) if unicodedata.category(ch) != "Mn")
+
+
 def db():
     con = sqlite3.connect(DB_PATH)
     con.row_factory = sqlite3.Row
+    con.create_function("norm", 1, norm, deterministic=True)
     return con
 
 
@@ -353,8 +359,9 @@ async def backfill():
 def _find_chats(contato: str, numero: str | None):
     q = f"%{contato.strip()}%"
     digits = re.sub(r"\D", "", contato)
-    sql = ("select chat, numero, max(ts) ult from msgs where grupo=0 and (nome like ? or chat like ?"
-           " or chat in (select jid from contatos where nome like ?)"
+    q = norm(q)
+    sql = ("select chat, numero, max(ts) ult from msgs where grupo=0 and (norm(nome) like ? or chat like ?"
+           " or chat in (select jid from contatos where norm(nome) like ?)"
            + (" or telefone like ?" if digits else "") + ")")
     args = [q, q, q] + ([f"%{digits[-8:]}%"] if digits else [])
     if numero in INSTANCES:
@@ -555,8 +562,29 @@ def _resolve_dest(destino: str, numero: str):
         if len(digits) in (10, 11):
             digits = "55" + digits
         return digits, digits, numero if numero in INSTANCES else "01"
+    with db() as con:
+        exatos = con.execute("select jid, nome from contatos where norm(nome)=? and jid like '%@s.whatsapp.net'",
+                             (norm(destino.strip()),)).fetchall()
+        parecidos = con.execute("select jid, nome from contatos where norm(nome) like ? and jid like '%@s.whatsapp.net' limit 8",
+                                (f"%{norm(destino.strip())}%",)).fetchall()
     chats = _find_chats(destino, numero or None)
-    if not chats:
+    chat_ids = {c["chat"] for c in chats}
+    exato_ids = {r["jid"] for r in exatos}
+    if chats:
+        alvos = chat_ids | exato_ids
+        if len(alvos) > 1:
+            if len(exato_ids) == 1 and exato_ids <= chat_ids:
+                chats = [c for c in chats if c["chat"] in exato_ids]
+            else:
+                ops = [f"{label(c)} ({c.split('@')[0]})" for c in alvos]
+                return "AMBIGUO", "; ".join(ops[:8]), ""
+    else:
+        cand = exatos or parecidos
+        if len(cand) == 1:
+            alvo = cand[0]["jid"].split("@")[0]
+            return alvo, f"{cand[0]['nome']} ({alvo})", numero if numero in INSTANCES else "01"
+        if cand:
+            return "AMBIGUO", "; ".join(f"{r['nome']} ({r['jid'].split('@')[0]})" for r in cand), ""
         return None
     c = chats[0]
     alvo = c["chat"].split("@")[0] if c["chat"].endswith("@s.whatsapp.net") else c["chat"]
@@ -568,6 +596,8 @@ def tool_preparar_envio(destino: str, texto: str = "", anexo_contato: str = "", 
     if not dest:
         return f"Não achei o contato '{destino}'. Peça o número."
     alvo, rot, num = dest
+    if alvo == "AMBIGUO":
+        return f"Mais de um contato parecido com '{destino}': {rot}. Pergunte ao Felipe qual é (nada foi preparado)."
     anexo = None
     if anexo_contato or anexo_nome:
         found = _find_attachment(anexo_contato, "", anexo_nome)
@@ -745,7 +775,7 @@ TOOLS = [
                     "destino = nome do contato ou telefone. Para encaminhar arquivo: anexo_contato='grupo' (último arquivo "
                     "mandado no grupo) ou o contato de onde veio, e/ou anexo_nome (parte do nome do arquivo).",
      "input_schema": {"type": "object", "properties": {
-         "destino": {"type": "string"}, "texto": {"type": "string"}, "anexo_contato": {"type": "string"},
+         "destino": {"type": "string", "description": "nome como está salvo na agenda (ex.: 'Mãe', não 'minha mãe') ou telefone"}, "texto": {"type": "string"}, "anexo_contato": {"type": "string"},
          "anexo_nome": {"type": "string"},
          "numero": {"type": "string", "description": "de qual WhatsApp enviar: '01' ou '02' (padrão: o da conversa)"}},
          "required": ["destino"]}},
