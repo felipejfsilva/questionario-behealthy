@@ -1080,6 +1080,40 @@ async def handle_command(texto: str, anexo: dict | None = None):
         await send_group(resposta)
 
 
+INGEST_TOKEN = os.environ.get("INGEST_TOKEN", "")
+
+
+@app.post("/resumo")
+async def receber_resumo(request: Request):
+    """Recebe o resumo de uma gravação (H3RMES no Mac) e posta no grupo do Jonny.
+    Corpo JSON: {id, quando, titulo, resumo, tarefas: [str]}. Header: Authorization: Bearer INGEST_TOKEN."""
+    if not INGEST_TOKEN or request.headers.get("authorization", "") != f"Bearer {INGEST_TOKEN}":
+        raise HTTPException(401)
+    b = await request.json()
+    gid = str(b.get("id") or "")[:200]
+    if gid:
+        with db() as con:
+            if con.execute("select 1 from kv where k=?", ("resumo:" + gid,)).fetchone():
+                return {"ok": True, "duplicado": True}
+    titulo = str(b.get("titulo") or "Gravação")[:200]
+    quando = str(b.get("quando") or "")[:40]
+    resumo = str(b.get("resumo") or "").strip()[:6000]
+    tarefas = [str(t).strip()[:500] for t in (b.get("tarefas") or []) if str(t).strip()][:20]
+    ids = []
+    with db() as con:
+        for t in tarefas:
+            cur = con.execute("insert into tarefas(criada,numero,contato,telefone,descricao,prazo) values(?,?,?,?,?,?)",
+                              (int(time.time()), "H3RMES", titulo, "", t, ""))
+            ids.append(cur.lastrowid)
+    texto = f"🎙️ *{titulo}*" + (f" ({quando})" if quando else "") + f"\n\n{resumo}"
+    if ids:
+        texto += "\n\n*Tarefas criadas*\n" + "\n".join(f"#{i} {t}" for i, t in zip(ids, tarefas))
+    await send_group(texto)
+    if gid:
+        kv_set("resumo:" + gid, int(time.time()))
+    return {"ok": True, "tarefas": ids}
+
+
 @app.post("/webhook/{secret}")
 @app.post("/webhook/{secret}/{event}")
 async def webhook(secret: str, request: Request, event: str = ""):
