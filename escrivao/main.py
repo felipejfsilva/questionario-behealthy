@@ -1018,6 +1018,10 @@ async def scheduler():
 @asynccontextmanager
 async def lifespan(app):
     init_db()
+    with db() as con:  # correção única 20/12: teste do H3RMES com nome completo
+        con.execute("update tarefas set status='cancelada', concluida=?, contato='Consulta J.P.S. · Poços de Caldas' "
+                    "where numero='H3RMES' and id between 27 and 33 and contato like '%Pedro Dos Santos%'",
+                    (int(time.time()),))
     task = asyncio.create_task(scheduler())
     yield
     task.cancel()
